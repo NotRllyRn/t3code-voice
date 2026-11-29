@@ -50,11 +50,11 @@ export type NativeLiveEvent =
 
 export type NativeLiveAppend = {
   readonly delegationId?: string;
-  readonly channel: "quiet" | "speakable";
+  readonly channel: "quiet" | "commentary" | "speakable";
   readonly text: string;
 };
 export type NativeLiveAppendMessage = {
-  readonly channel: "speakable";
+  readonly channel: "commentary" | "speakable";
   readonly content: readonly [{ readonly type: "input_text"; readonly text: string }];
 } & (
   | { readonly type: "session.context.append" }
@@ -189,15 +189,17 @@ export function decodeNativeLiveEvent(frame: string): NativeLiveEvent | null {
 export function encodeNativeLiveAppend(
   input: NativeLiveAppend,
 ): readonly NativeLiveAppendMessage[] {
-  if (input.channel !== "quiet" && input.channel !== "speakable") throw invalid();
+  if (input.channel !== "quiet" && input.channel !== "commentary" && input.channel !== "speakable")
+    throw invalid();
   const value = text(
     input.text,
     input.channel === "quiet" ? NATIVE_LIVE_MAX_CONTEXT_BYTES : NATIVE_LIVE_MAX_NARRATION_BYTES,
   );
   if (!value.trim()) throw invalid();
   const delegationId = input.delegationId === undefined ? undefined : id(input.delegationId);
-  // Frameless commentary can speak; passive context stays local until an explicit offer.
+  // Passive context stays local; commentary lets the live model choose silence or a brief update.
   if (input.channel === "quiet") return [];
+  const wireChannel = input.channel;
   const chunks: string[] = [];
   let chunk = "";
   let bytes = 0;
@@ -216,7 +218,7 @@ export function encodeNativeLiveAppend(
     ...(delegationId === undefined
       ? { type: "session.context.append" }
       : { type: "delegation.context.append", delegation_item_id: delegationId }),
-    channel: "speakable",
+    channel: wireChannel,
     content: [{ type: "input_text", text: chunk }],
   }));
 }

@@ -2055,7 +2055,7 @@ it.effect.each([1, 4])("result snapshots stay constant per poll with %s tracked 
         messageRunIds: entries.map((entry) => entry.run.id),
         messageRoles: ["assistant"],
         turnItemRunIds: entries.map((entry) => entry.run.id),
-        turnItemTypes: ["assistant_message"],
+        turnItemTypes: ["assistant_message", "dynamic_tool"],
       });
       expect(lookups.mock.calls.filter(([, fields]) => fields.includes("attempts"))).toHaveLength(
         1,
@@ -3063,4 +3063,553 @@ it.effect.each(["completed", "mute-preview", "known-window"] as const)(
       );
       expect(records.runs).toHaveLength(scenario === "completed" ? 1 : 0);
     }).pipe(Effect.provide(services)),
+);
+
+it.effect(
+  "mid-turn send_to_user speaks immediately and finalized mid-turn updates use commentary",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("thread:midturn-speech");
+        yield* VoiceFixture.create(threadId);
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const appends: NativeLiveAppend[] = [];
+        const offers = new Map<string, import("./liveAgentSession.ts").LiveResultOffer>();
+        const agent = yield* makeLiveAgentSession({
+          binding: { threadId },
+          sessionId: "midturn-speech",
+          preferences: { voice: "maple", notifications: "terminal" },
+          resultOffers: offers,
+          onBound: () => {},
+          send: () => Effect.void,
+          append: (event) =>
+            Effect.sync(() => {
+              encodeNativeLiveAppend(event);
+              appends.push(event);
+            }),
+        });
+        yield* agent.seed;
+        yield* agent.receive({
+          type: "turn_done",
+          role: "user",
+          turnId: "human-1",
+          text: "Watch my background threads.",
+        });
+        yield* agent.receive({
+          type: "delegation",
+          delegationId: "del-1",
+          userTurnId: "human-1",
+          instructions: "Watch my background threads.",
+          provenance: "native_live_delegation",
+        });
+        const { runs } = yield* threads.getThreadRecords(threadId, ["runs"]);
+        const run = runs[0]!;
+        const base = {
+          id: EventId.make("midturn-event"),
+          threadId,
+          occurredAt: DateTime.makeUnsafe(1000),
+        };
+        const putMessage = (
+          id: string,
+          text: string,
+          atMs: number,
+          opts: {
+            streaming?: boolean;
+            withItem?: boolean;
+            phase?: "commentary" | "final_answer";
+            ordinal?: number;
+          } = {},
+        ) =>
+          Effect.gen(function* () {
+            const at = DateTime.makeUnsafe(atMs);
+            yield* store.apply({
+              ...base,
+              type: "message.updated",
+              payload: {
+                id: MessageId.make(id),
+                threadId,
+                runId: run.id,
+                nodeId: run.rootNodeId,
+                role: "assistant",
+                createdBy: "agent",
+                creationSource: "provider",
+                text,
+                attachments: [],
+                streaming: opts.streaming ?? false,
+                createdAt: at,
+                updatedAt: at,
+              },
+            });
+            if (opts.withItem !== false)
+              yield* store.apply({
+                ...base,
+                type: "turn-item.updated",
+                payload: {
+                  id: TurnItemId.make(`item-${id}`),
+                  threadId,
+                  runId: run.id,
+                  nodeId: run.rootNodeId,
+                  ordinal: opts.ordinal ?? 1,
+                  type: "assistant_message",
+                  status: opts.streaming ? "running" : "completed",
+                  startedAt: at,
+                  completedAt: opts.streaming ? null : at,
+                  updatedAt: at,
+                  messageId: MessageId.make(id),
+                  ...(opts.phase ? { phase: opts.phase } : {}),
+                  text: "",
+                  textOmitted: true,
+                  streaming: opts.streaming ?? false,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  title: null,
+                },
+              });
+          });
+        yield* store.apply({
+          ...base,
+          type: "run.updated",
+          payload: { ...run, status: "running" },
+        });
+        // Streaming mid-turn message and message without matching turnItem must stay quiet.
+        yield* TestClock.adjust("5 seconds");
+        yield* putMessage("mid-msg-1", "Checking threads...", 5000, { streaming: true });
+        yield* agent.poll;
+        yield* putMessage(
+          "mid-msg-1",
+          "Sent cleanup to Storage. Anything you want sent to Reviff?",
+          5000,
+          { streaming: false, withItem: false },
+        );
+        yield* TestClock.adjust("3 seconds");
+        yield* agent.poll;
+        expect(appends.filter((event) => event.channel === "commentary")).toHaveLength(0);
+
+        // Once completed assistant_message item arrives, an unphased message with no active tool/later item stays quiet.
+        yield* putMessage(
+          "mid-msg-1",
+          "Sent cleanup to Storage. Anything you want sent to Reviff?",
+          8000,
+          { streaming: false, withItem: true, ordinal: 1 },
+        );
+        yield* agent.poll;
+        expect(appends.filter((event) => event.channel === "commentary")).toHaveLength(0);
+        // An active background tool (e.g. schedule wait) proves the turn is ongoing, so commentary emits.
+        yield* store.apply({
+          ...base,
+          type: "turn-item.updated",
+          payload: {
+            id: TurnItemId.make("tool-wait-1"),
+            threadId,
+            runId: run.id,
+            nodeId: run.rootNodeId,
+            ordinal: 2,
+            type: "dynamic_tool",
+            status: "running",
+            startedAt: DateTime.makeUnsafe(8000),
+            completedAt: null,
+            updatedAt: DateTime.makeUnsafe(8000),
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            title: "Run schedule",
+            toolName: "schedule",
+            input: { DurationSeconds: 60 },
+            output: null,
+          },
+        });
+        yield* TestClock.adjust("2 seconds");
+        yield* agent.poll;
+        yield* agent.poll;
+        const commentaries = appends.filter((event) => event.channel === "commentary");
+        expect(commentaries).toHaveLength(1);
+        expect(JSON.parse(commentaries[0]!.text)).toMatchObject({
+          source: "T3_mid_turn_update",
+          runId: run.id,
+          messageId: "mid-msg-1",
+          sourceMessageIds: ["mid-msg-1"],
+          actualAgentUpdate: "Sent cleanup to Storage. Anything you want sent to Reviff?",
+        });
+        expect(appends.filter((event) => event.channel === "speakable")).toHaveLength(0);
+
+        // final_answer phase is excluded; cooldown prevents spam before 15s, then allows next update.
+        yield* TestClock.adjust("5 seconds");
+        yield* putMessage("mid-final", "Final answer text", 15000, {
+          phase: "final_answer",
+          ordinal: 2,
+        });
+        yield* putMessage("mid-msg-2", "Still deleting; re-checking in 60s.", 15000, {
+          phase: "commentary",
+          ordinal: 3,
+        });
+        yield* agent.poll;
+        expect(appends.filter((event) => event.channel === "commentary")).toHaveLength(1);
+        yield* TestClock.adjust("11 seconds");
+        yield* agent.poll;
+        expect(appends.filter((event) => event.channel === "commentary")).toHaveLength(2);
+        expect(
+          JSON.parse(appends.filter((event) => event.channel === "commentary")[1]!.text),
+        ).toMatchObject({ messageId: "mid-msg-2" });
+
+        // Path B: completed root send_to_user speaks immediately; running, error, and child items do not.
+        const putSend = (
+          id: string,
+          status: "running" | "completed",
+          output: unknown,
+          ordinal: number,
+          parentItemId: TurnItemId | null = null,
+        ) =>
+          store.apply({
+            ...base,
+            type: "turn-item.updated",
+            payload: {
+              id: TurnItemId.make(id),
+              threadId,
+              runId: run.id,
+              nodeId: run.rootNodeId,
+              ordinal,
+              type: "dynamic_tool",
+              status,
+              startedAt: DateTime.makeUnsafe(26000),
+              completedAt: status === "completed" ? DateTime.makeUnsafe(26000) : null,
+              updatedAt: DateTime.makeUnsafe(26000),
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId,
+              title: null,
+              toolName: "t3-code.send_to_user",
+              input: { message: "msg" },
+              output,
+            },
+          });
+        yield* putSend(
+          "tool-send-1",
+          "completed",
+          { sentMessage: "Storage thread finished cleanup.", message: "Shown to the user." },
+          4,
+        );
+        yield* putSend("tool-send-running", "running", { sentMessage: "Not done yet" }, 5);
+        yield* putSend("tool-send-error", "completed", { isError: true, sentMessage: "Denied" }, 6);
+        yield* putSend(
+          "tool-send-child",
+          "completed",
+          { sentMessage: "Subagent message" },
+          7,
+          TurnItemId.make("parent-1"),
+        );
+        yield* agent.poll;
+        yield* agent.poll;
+        const direct = appends.filter(
+          (event) =>
+            event.channel === "speakable" && JSON.parse(event.text).status === "mid_turn_message",
+        );
+        expect(direct).toHaveLength(1);
+        expect(JSON.parse(direct[0]!.text)).toMatchObject({
+          status: "mid_turn_message",
+          runId: run.id,
+          turnItemId: "tool-send-1",
+          actualAgentMessage: "Storage thread finished cleanup.",
+        });
+        expect(offers.get(JSON.stringify(["send_to_user", threadId, run.id, "tool-send-1"]))).toBe(
+          "sent",
+        );
+      }),
+    ).pipe(Effect.provide(services)),
+);
+
+it.effect(
+  "mid-turn commentary avoids final double-speak, stale revisions, backward replay, and Path B retries pending reconnects",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("thread:midturn-guards");
+        yield* VoiceFixture.create(threadId);
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const appends: NativeLiveAppend[] = [];
+        const offers = new Map<string, import("./liveAgentSession.ts").LiveResultOffer>();
+        const agent = yield* makeLiveAgentSession({
+          binding: { threadId },
+          sessionId: "midturn-guards-1",
+          preferences: { voice: "maple", notifications: "terminal" },
+          resultOffers: offers,
+          onBound: () => {},
+          send: () => Effect.void,
+          append: (event) =>
+            Effect.sync(() => {
+              encodeNativeLiveAppend(event);
+              appends.push(event);
+            }),
+        });
+        yield* agent.seed;
+        yield* agent.receive({
+          type: "turn_done",
+          role: "user",
+          turnId: "h-1",
+          text: "Run check",
+        });
+        yield* agent.receive({
+          type: "delegation",
+          delegationId: "d-1",
+          userTurnId: "h-1",
+          instructions: "Run check",
+          provenance: "native_live_delegation",
+        });
+        const { runs } = yield* threads.getThreadRecords(threadId, ["runs"]);
+        const run = runs[0]!;
+        const base = {
+          id: EventId.make("guard-event"),
+          threadId,
+          occurredAt: DateTime.makeUnsafe(1000),
+        };
+        yield* store.apply({
+          ...base,
+          type: "run.updated",
+          payload: { ...run, status: "running" },
+        });
+        const emitMsg = (
+          id: string,
+          text: string,
+          atMs: number,
+          opts: { streaming?: boolean; phase?: "commentary" | "final_answer"; ordinal: number },
+        ) =>
+          Effect.gen(function* () {
+            const at = DateTime.makeUnsafe(atMs);
+            yield* store.apply({
+              ...base,
+              type: "message.updated",
+              payload: {
+                id: MessageId.make(id),
+                threadId,
+                runId: run.id,
+                nodeId: run.rootNodeId,
+                role: "assistant",
+                createdBy: "agent",
+                creationSource: "provider",
+                text,
+                attachments: [],
+                streaming: opts.streaming ?? false,
+                createdAt: at,
+                updatedAt: at,
+              },
+            });
+            yield* store.apply({
+              ...base,
+              type: "turn-item.updated",
+              payload: {
+                id: TurnItemId.make(`item-${id}`),
+                threadId,
+                runId: run.id,
+                nodeId: run.rootNodeId,
+                ordinal: opts.ordinal,
+                type: "assistant_message",
+                status: opts.streaming ? "running" : "completed",
+                startedAt: at,
+                completedAt: opts.streaming ? null : at,
+                updatedAt: at,
+                messageId: MessageId.make(id),
+                ...(opts.phase ? { phase: opts.phase } : {}),
+                text: "",
+                textOmitted: true,
+                streaming: opts.streaming ?? false,
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                title: null,
+              },
+            });
+          });
+
+        // 1. Stale revision: newer streaming snapshot followed by older finalized snapshot must not speak.
+        yield* TestClock.adjust("6 seconds");
+        yield* emitMsg("stale-msg", "Newer streaming text", 6000, { streaming: true, ordinal: 1 });
+        yield* agent.poll;
+        yield* emitMsg("stale-msg", "Older stale text", 5000, {
+          streaming: false,
+          phase: "commentary",
+          ordinal: 1,
+        });
+        yield* agent.poll;
+        expect(appends.filter((event) => event.channel === "commentary")).toHaveLength(0);
+
+        // 2. Two fresh messages before one poll: emits newer, never replays older after cooldown.
+        yield* TestClock.adjust("4 seconds");
+        yield* emitMsg("older-q", "Old question?", 9500, { phase: "commentary", ordinal: 2 });
+        yield* emitMsg("newer-q", "Newer question?", 9800, { phase: "commentary", ordinal: 3 });
+        yield* agent.poll;
+        expect(
+          appends
+            .filter((event) => event.channel === "commentary")
+            .map((event) => JSON.parse(event.text).messageId),
+        ).toEqual(["newer-q"]);
+        yield* TestClock.adjust("16 seconds");
+        yield* agent.poll;
+        expect(appends.filter((event) => event.channel === "commentary")).toHaveLength(1);
+
+        // 3. Unphased final answer + interrupted tool + slow (>5s) completion: terminal speakable only, zero commentary.
+        yield* store.apply({
+          ...base,
+          type: "turn-item.updated",
+          payload: {
+            id: TurnItemId.make("interrupted-tool"),
+            threadId,
+            runId: run.id,
+            nodeId: run.rootNodeId,
+            ordinal: 3,
+            type: "dynamic_tool",
+            status: "interrupted",
+            startedAt: DateTime.makeUnsafe(25000),
+            completedAt: DateTime.makeUnsafe(25000),
+            updatedAt: DateTime.makeUnsafe(25000),
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            title: null,
+            toolName: "schedule",
+            input: { DurationSeconds: 60 },
+            output: null,
+          },
+        });
+        yield* emitMsg("unphased-final", "All done.", 26000, { ordinal: 4 });
+        yield* agent.poll;
+        yield* TestClock.adjust("6 seconds");
+        yield* agent.poll;
+        expect(appends.filter((event) => event.channel === "commentary")).toHaveLength(1);
+        // Deferred send_to_user while human is speaking still delivers when run completes and speech unblocks.
+        yield* agent.receive({
+          type: "turn_created",
+          role: "user",
+          turnId: "h-speaking",
+          text: "Hold on",
+        });
+        yield* store.apply({
+          ...base,
+          type: "turn-item.updated",
+          payload: {
+            id: TurnItemId.make("deferred-send"),
+            threadId,
+            runId: run.id,
+            nodeId: run.rootNodeId,
+            ordinal: 5,
+            type: "dynamic_tool",
+            status: "completed",
+            startedAt: DateTime.makeUnsafe(32000),
+            completedAt: DateTime.makeUnsafe(32000),
+            updatedAt: DateTime.makeUnsafe(32000),
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            title: null,
+            toolName: "t3-code.send_to_user",
+            input: { message: "Deferred summary." },
+            output: { sentMessage: "Deferred summary.", message: "Shown." },
+          },
+        });
+        yield* store.apply({
+          ...base,
+          type: "run.updated",
+          payload: { ...run, status: "completed" },
+        });
+        yield* agent.poll;
+        expect(
+          appends.filter(
+            (event) =>
+              event.channel === "speakable" && JSON.parse(event.text).status === "mid_turn_message",
+          ),
+        ).toHaveLength(0);
+        yield* agent.receive({
+          type: "turn_done",
+          role: "user",
+          turnId: "h-speaking",
+          text: "Hold on.",
+        });
+        yield* agent.poll;
+        expect(appends.filter((event) => event.channel === "commentary")).toHaveLength(1);
+        expect(
+          appends.filter(
+            (event) =>
+              event.channel === "speakable" && JSON.parse(event.text).status === "mid_turn_message",
+          ),
+        ).toHaveLength(1);
+        expect(
+          appends.filter(
+            (event) =>
+              event.channel === "speakable" && JSON.parse(event.text).status === "completed",
+          ),
+        ).toHaveLength(1);
+
+        // 4. Path B reconnect: preexisting historical item stays suppressed, pending item retries once.
+        const run2 = {
+          ...run,
+          id: RunId.make("run:reconnect-send"),
+          ordinal: 2,
+          status: "running" as const,
+        };
+        yield* store.apply({ ...base, type: "run.updated", payload: run2 });
+        const putSend2 = (id: string, atMs: number, text: string, ordinal: number) =>
+          store.apply({
+            ...base,
+            type: "turn-item.updated",
+            payload: {
+              id: TurnItemId.make(id),
+              threadId,
+              runId: run2.id,
+              nodeId: run2.rootNodeId,
+              ordinal,
+              type: "dynamic_tool",
+              status: "completed",
+              startedAt: DateTime.makeUnsafe(atMs),
+              completedAt: DateTime.makeUnsafe(atMs),
+              updatedAt: DateTime.makeUnsafe(atMs),
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              title: null,
+              toolName: "t3-code.send_to_user",
+              input: { message: text },
+              output: { sentMessage: text, message: "Shown." },
+            },
+          });
+        yield* putSend2("hist-send", 26000, "Historical before reconnect", 1);
+        yield* putSend2("pending-send", 26000, "Ambiguous write retry", 2);
+        const pendingKey = JSON.stringify(["send_to_user", threadId, run2.id, "pending-send"]);
+        offers.set(pendingKey, "pending");
+        yield* TestClock.adjust("5 seconds");
+        const reconnectAppends: NativeLiveAppend[] = [];
+        const reconnected = yield* makeLiveAgentSession({
+          binding: { threadId },
+          sessionId: "midturn-guards-2",
+          preferences: { voice: "maple", notifications: "terminal" },
+          resultOffers: offers,
+          onBound: () => {},
+          send: () => Effect.void,
+          append: (event) =>
+            Effect.sync(() => {
+              encodeNativeLiveAppend(event);
+              reconnectAppends.push(event);
+            }),
+        });
+        yield* reconnected.seed;
+        yield* reconnected.poll;
+        yield* reconnected.poll;
+        const retried = reconnectAppends.filter(
+          (event) =>
+            event.channel === "speakable" && JSON.parse(event.text).status === "mid_turn_message",
+        );
+        expect(retried).toHaveLength(1);
+        expect(JSON.parse(retried[0]!.text)).toMatchObject({
+          turnItemId: "pending-send",
+          actualAgentMessage: "Ambiguous write retry",
+        });
+      }),
+    ).pipe(Effect.provide(services)),
 );
