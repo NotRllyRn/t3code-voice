@@ -36,7 +36,6 @@ const fail = () => new LiveConnectionError({ reason: "incompatible-protocol" });
 const bounded = (value: string, max: number) => Buffer.byteLength(value, "utf8") <= max;
 const PROGRESS_FRESH_MS = 20000;
 const COMMENTARY_COOLDOWN_MS = 15000;
-const UNPHASED_SETTLE_MS = 2000;
 const MAX_MIDTURN_COMMENTARY = 12;
 const DISCOVERY_BATCH = 8;
 const CONTEXT_BATCH = 8;
@@ -1004,8 +1003,8 @@ export const makeLiveAgentSession = Effect.fn("LiveAgent.make")(function* (input
           ...(item?.phase ? { phase: item.phase } : {}),
         });
       }
-      // Path B: explicit send_to_user tool calls during an active run are always speakable.
-      if (!terminal.has(run.status) && !speechBlocked() && speechOffers < DISCOVERY_BATCH) {
+      // Path B: explicit send_to_user tool calls are always speakable, including if deferred until run completion.
+      if (!stopped && !speechBlocked() && speechOffers < DISCOVERY_BATCH) {
         const directItems = (itemsByRun.get(run.id) ?? [])
           .flatMap((item) => {
             if (
@@ -1028,7 +1027,7 @@ export const makeLiveAgentSession = Effect.fn("LiveAgent.make")(function* (input
           })
           .sort((a, b) => a.ordinal - b.ordinal);
         for (const item of directItems) {
-          if (speechOffers >= DISCOVERY_BATCH || speechBlocked()) break;
+          if (stopped || speechOffers >= DISCOVERY_BATCH || speechBlocked()) break;
           const sentText = sentMessageFromToolItem(item)?.trim();
           if (!sentText) continue;
           const key = stringify(["send_to_user", threadId, current.runId, item.id]);
@@ -1053,7 +1052,9 @@ export const makeLiveAgentSession = Effect.fn("LiveAgent.make")(function* (input
               runId: current.runId,
               turnItemId: item.id,
               actualAgentMessage: sentText,
-              note: "Direct mid-turn message from the coding agent to the user. Convey it briefly; the task is still running.",
+              note: terminal.has(run.status)
+                ? "Direct message from the coding agent to the user. Convey it briefly."
+                : "Direct mid-turn message from the coding agent to the user. Convey it briefly; the task is still running.",
             },
             {
               status: "mid_turn_message",
@@ -1225,6 +1226,15 @@ export const makeLiveAgentSession = Effect.fn("LiveAgent.make")(function* (input
         current.commentaryCount < MAX_MIDTURN_COMMENTARY &&
         now - commentaryAt >= COMMENTARY_COOLDOWN_MS
       ) {
+        const runItems = itemsByRun.get(run.id) ?? [];
+        const hasActiveTool = runItems.some(
+          (item) =>
+            item.type === "dynamic_tool" &&
+            item.parentItemId === null &&
+            item.status !== "completed" &&
+            item.status !== "failed" &&
+            item.status !== "cancelled",
+        );
         const candidates = messages.filter((message) => {
           if (
             message.streaming ||
@@ -1242,6 +1252,13 @@ export const makeLiveAgentSession = Effect.fn("LiveAgent.make")(function* (input
           )
             return false;
           if (notifications === "progress" && item.phase === "commentary") return false;
+          // Unphased messages can be the final answer awaiting slow checkpointing; require proof of ongoing work.
+          if (
+            item.phase === undefined &&
+            !hasActiveTool &&
+            !runItems.some((other) => other.ordinal > item.ordinal)
+          )
+            return false;
           const updatedAt = DateTime.toEpochMillis(message.updatedAt);
           const itemAt = DateTime.toEpochMillis(item.updatedAt);
           const previous = current.context.get(message.id);
@@ -1253,7 +1270,6 @@ export const makeLiveAgentSession = Effect.fn("LiveAgent.make")(function* (input
           )
             return false;
           if (current.preexisting && updatedAt <= seededAt) return false;
-          if (item.phase === undefined && now - updatedAt < UNPHASED_SETTLE_MS) return false;
           return (
             updatedAt >= humanAt &&
             updatedAt > commentarySourceAt &&

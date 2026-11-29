@@ -3188,7 +3188,7 @@ it.effect(
         yield* agent.poll;
         expect(appends.filter((event) => event.channel === "commentary")).toHaveLength(0);
 
-        // Once completed assistant_message item arrives, unphased message waits 2s settle window.
+        // Once completed assistant_message item arrives, an unphased message with no active tool/later item stays quiet.
         yield* putMessage(
           "mid-msg-1",
           "Sent cleanup to Storage. Anything you want sent to Reviff?",
@@ -3197,6 +3197,31 @@ it.effect(
         );
         yield* agent.poll;
         expect(appends.filter((event) => event.channel === "commentary")).toHaveLength(0);
+        // An active background tool (e.g. schedule wait) proves the turn is ongoing, so commentary emits.
+        yield* store.apply({
+          ...base,
+          type: "turn-item.updated",
+          payload: {
+            id: TurnItemId.make("tool-wait-1"),
+            threadId,
+            runId: run.id,
+            nodeId: run.rootNodeId,
+            ordinal: 2,
+            type: "dynamic_tool",
+            status: "running",
+            startedAt: DateTime.makeUnsafe(8000),
+            completedAt: null,
+            updatedAt: DateTime.makeUnsafe(8000),
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            title: "Run schedule",
+            toolName: "schedule",
+            input: { DurationSeconds: 60 },
+            output: null,
+          },
+        });
         yield* TestClock.adjust("2 seconds");
         yield* agent.poll;
         yield* agent.poll;
@@ -3427,17 +3452,69 @@ it.effect(
         yield* agent.poll;
         expect(appends.filter((event) => event.channel === "commentary")).toHaveLength(1);
 
-        // 3. Unphased final answer + run completes within settle window: terminal speakable only, no commentary.
+        // 3. Unphased final answer + slow (>5s) run completion: terminal speakable only, zero commentary.
         yield* emitMsg("unphased-final", "All done.", 26000, { ordinal: 4 });
         yield* agent.poll;
+        yield* TestClock.adjust("6 seconds");
+        yield* agent.poll;
         expect(appends.filter((event) => event.channel === "commentary")).toHaveLength(1);
+        // Deferred send_to_user while human is speaking still delivers when run completes and speech unblocks.
+        yield* agent.receive({
+          type: "turn_created",
+          role: "user",
+          turnId: "h-speaking",
+          text: "Hold on",
+        });
+        yield* store.apply({
+          ...base,
+          type: "turn-item.updated",
+          payload: {
+            id: TurnItemId.make("deferred-send"),
+            threadId,
+            runId: run.id,
+            nodeId: run.rootNodeId,
+            ordinal: 5,
+            type: "dynamic_tool",
+            status: "completed",
+            startedAt: DateTime.makeUnsafe(32000),
+            completedAt: DateTime.makeUnsafe(32000),
+            updatedAt: DateTime.makeUnsafe(32000),
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            title: null,
+            toolName: "t3-code.send_to_user",
+            input: { message: "Deferred summary." },
+            output: { sentMessage: "Deferred summary.", message: "Shown." },
+          },
+        });
         yield* store.apply({
           ...base,
           type: "run.updated",
           payload: { ...run, status: "completed" },
         });
         yield* agent.poll;
+        expect(
+          appends.filter(
+            (event) =>
+              event.channel === "speakable" && JSON.parse(event.text).status === "mid_turn_message",
+          ),
+        ).toHaveLength(0);
+        yield* agent.receive({
+          type: "turn_done",
+          role: "user",
+          turnId: "h-speaking",
+          text: "Hold on.",
+        });
+        yield* agent.poll;
         expect(appends.filter((event) => event.channel === "commentary")).toHaveLength(1);
+        expect(
+          appends.filter(
+            (event) =>
+              event.channel === "speakable" && JSON.parse(event.text).status === "mid_turn_message",
+          ),
+        ).toHaveLength(1);
         expect(
           appends.filter(
             (event) =>

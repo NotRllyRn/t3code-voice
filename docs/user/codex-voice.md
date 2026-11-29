@@ -128,12 +128,12 @@ recovery keeps those choices and mute state. Native Live does not expose support
 speed or tone controls here.
 
 By default, task feedback announces completion, blocked work, requests for
-attention, and explicit mid-turn `send_to_user` messages. Finalized mid-turn
-written updates are also forwarded on the live `commentary` channel so the voice
-model can stay silent for routine polling and speak briefly only for questions,
-blockers, or completed tracked work. Turn on **Read progress aloud** to force
-narration of coding-agent commentary updates. This switch also updates an active
-session. Private reasoning is never narrated. Task notifications wait while a
+attention, and direct mid-turn messages from the coding agent. Finalized
+mid-turn updates are also shared with the voice model so it can stay silent for
+routine polling and speak briefly only for questions, blockers, or completed
+tracked work. Turn on **Read progress aloud** to force narration of coding-agent
+commentary updates. This switch also updates an active session. Private
+reasoning is never narrated. Task notifications wait while a
 native human turn is active, then resume after its final transcript. There is a
 short detection boundary before the native service reports that turn; this is
 not a guarantee against every interruption.
