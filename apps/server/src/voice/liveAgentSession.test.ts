@@ -2055,7 +2055,7 @@ it.effect.each([1, 4])("result snapshots stay constant per poll with %s tracked 
         messageRunIds: entries.map((entry) => entry.run.id),
         messageRoles: ["assistant"],
         turnItemRunIds: entries.map((entry) => entry.run.id),
-        turnItemTypes: ["assistant_message"],
+        turnItemTypes: ["assistant_message", "dynamic_tool"],
       });
       expect(lookups.mock.calls.filter(([, fields]) => fields.includes("attempts"))).toHaveLength(
         1,
@@ -3063,4 +3063,206 @@ it.effect.each(["completed", "mute-preview", "known-window"] as const)(
       );
       expect(records.runs).toHaveLength(scenario === "completed" ? 1 : 0);
     }).pipe(Effect.provide(services)),
+);
+
+it.effect(
+  "mid-turn send_to_user speaks immediately and finalized mid-turn updates use commentary",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("thread:midturn-speech");
+        yield* VoiceFixture.create(threadId);
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const appends: NativeLiveAppend[] = [];
+        const offers = new Map<string, import("./liveAgentSession.ts").LiveResultOffer>();
+        const agent = yield* makeLiveAgentSession({
+          binding: { threadId },
+          sessionId: "midturn-speech",
+          preferences: { voice: "maple", notifications: "terminal" },
+          resultOffers: offers,
+          onBound: () => {},
+          send: () => Effect.void,
+          append: (event) =>
+            Effect.sync(() => {
+              encodeNativeLiveAppend(event);
+              appends.push(event);
+            }),
+        });
+        yield* agent.seed;
+        yield* agent.receive({
+          type: "turn_done",
+          role: "user",
+          turnId: "human-1",
+          text: "Watch my background threads.",
+        });
+        yield* agent.receive({
+          type: "delegation",
+          delegationId: "del-1",
+          userTurnId: "human-1",
+          instructions: "Watch my background threads.",
+          provenance: "native_live_delegation",
+        });
+        const { runs } = yield* threads.getThreadRecords(threadId, ["runs"]);
+        const run = runs[0]!;
+        const base = {
+          id: EventId.make("midturn-event"),
+          threadId,
+          occurredAt: DateTime.makeUnsafe(1000),
+        };
+        yield* store.apply({
+          ...base,
+          type: "run.updated",
+          payload: { ...run, status: "running" },
+        });
+        // Streaming mid-turn message must stay quiet (never commentary).
+        yield* TestClock.adjust("5 seconds");
+        yield* store.apply({
+          ...base,
+          type: "message.updated",
+          payload: {
+            id: MessageId.make("mid-msg-1"),
+            threadId,
+            runId: run.id,
+            nodeId: run.rootNodeId,
+            role: "assistant",
+            createdBy: "agent",
+            creationSource: "provider",
+            text: "Checking threads...",
+            attachments: [],
+            streaming: true,
+            createdAt: DateTime.makeUnsafe(5000),
+            updatedAt: DateTime.makeUnsafe(5000),
+          },
+        });
+        yield* agent.poll;
+        expect(appends.filter((event) => event.channel === "commentary")).toHaveLength(0);
+        expect(appends.filter((event) => event.channel === "speakable")).toHaveLength(0);
+
+        // Finalized mid-turn assistant_message emits once on commentary, not speakable.
+        yield* store.apply({
+          ...base,
+          type: "message.updated",
+          payload: {
+            id: MessageId.make("mid-msg-1"),
+            threadId,
+            runId: run.id,
+            nodeId: run.rootNodeId,
+            role: "assistant",
+            createdBy: "agent",
+            creationSource: "provider",
+            text: "Sent cleanup to Storage. Anything you want sent to Reviff?",
+            attachments: [],
+            streaming: false,
+            createdAt: DateTime.makeUnsafe(5000),
+            updatedAt: DateTime.makeUnsafe(5000),
+          },
+        });
+        yield* agent.poll;
+        yield* agent.poll;
+        const commentaries = appends.filter((event) => event.channel === "commentary");
+        expect(commentaries).toHaveLength(1);
+        expect(JSON.parse(commentaries[0]!.text)).toMatchObject({
+          source: "T3_mid_turn_update",
+          runId: run.id,
+          messageId: "mid-msg-1",
+          actualAgentUpdate: "Sent cleanup to Storage. Anything you want sent to Reviff?",
+        });
+        expect(appends.filter((event) => event.channel === "speakable")).toHaveLength(0);
+
+        // Cooldown prevents rapid commentary spam before 15s, then allows the next finalized message.
+        yield* TestClock.adjust("5 seconds");
+        yield* store.apply({
+          ...base,
+          type: "message.updated",
+          payload: {
+            id: MessageId.make("mid-msg-2"),
+            threadId,
+            runId: run.id,
+            nodeId: run.rootNodeId,
+            role: "assistant",
+            createdBy: "agent",
+            creationSource: "provider",
+            text: "Still deleting; re-checking in 60s.",
+            attachments: [],
+            streaming: false,
+            createdAt: DateTime.makeUnsafe(10000),
+            updatedAt: DateTime.makeUnsafe(10000),
+          },
+        });
+        yield* agent.poll;
+        expect(appends.filter((event) => event.channel === "commentary")).toHaveLength(1);
+        yield* TestClock.adjust("11 seconds");
+        yield* agent.poll;
+        expect(appends.filter((event) => event.channel === "commentary")).toHaveLength(2);
+
+        // Path B: completed send_to_user dynamic_tool speaks immediately even under terminal notifications.
+        yield* store.apply({
+          ...base,
+          type: "turn-item.updated",
+          payload: {
+            id: TurnItemId.make("tool-send-1"),
+            threadId,
+            runId: run.id,
+            nodeId: run.rootNodeId,
+            ordinal: 1,
+            type: "dynamic_tool",
+            status: "completed",
+            startedAt: DateTime.makeUnsafe(21000),
+            completedAt: DateTime.makeUnsafe(21000),
+            updatedAt: DateTime.makeUnsafe(21000),
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            title: null,
+            toolName: "t3-code.send_to_user",
+            input: { message: "Storage thread finished cleanup." },
+            output: {
+              sentMessage: "Storage thread finished cleanup.",
+              message: "Shown to the user.",
+            },
+          },
+        });
+        // Non-completed or error send_to_user items must not speak.
+        yield* store.apply({
+          ...base,
+          type: "turn-item.updated",
+          payload: {
+            id: TurnItemId.make("tool-send-running"),
+            threadId,
+            runId: run.id,
+            nodeId: run.rootNodeId,
+            ordinal: 2,
+            type: "dynamic_tool",
+            status: "running",
+            startedAt: DateTime.makeUnsafe(21000),
+            completedAt: null,
+            updatedAt: DateTime.makeUnsafe(21000),
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            title: null,
+            toolName: "t3-code.send_to_user",
+            input: { message: "Not done yet" },
+            output: { sentMessage: "Not done yet" },
+          },
+        });
+        yield* agent.poll;
+        yield* agent.poll;
+        const direct = appends.filter(
+          (event) =>
+            event.channel === "speakable" && JSON.parse(event.text).status === "mid_turn_message",
+        );
+        expect(direct).toHaveLength(1);
+        expect(JSON.parse(direct[0]!.text)).toMatchObject({
+          status: "mid_turn_message",
+          runId: run.id,
+          turnItemId: "tool-send-1",
+          actualAgentMessage: "Storage thread finished cleanup.",
+        });
+        expect(offers.get("send_to_user:tool-send-1")).toBe("sent");
+      }),
+    ).pipe(Effect.provide(services)),
 );

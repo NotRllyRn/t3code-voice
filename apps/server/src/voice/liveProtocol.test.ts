@@ -164,7 +164,7 @@ describe("pinned native Live wire", () => {
     }
   });
 
-  it("keeps passive context local and encodes only deliberate speech offers", () => {
+  it("keeps passive context local and encodes commentary and deliberate speech offers", () => {
     expect(encodeNativeLiveAppend({ channel: "quiet", text: "Fictional context." })).toEqual([]);
     expect(
       encodeNativeLiveAppend({
@@ -173,6 +173,16 @@ describe("pinned native Live wire", () => {
         text: "Still working.",
       }),
     ).toEqual([]);
+    expect(encodeNativeLiveAppend({ channel: "commentary", text: "Fictional context." })).toEqual([
+      fixtures.quietAppend,
+    ]);
+    expect(
+      encodeNativeLiveAppend({
+        delegationId: "delegation-fictional",
+        channel: "commentary",
+        text: "Fictional feedback.",
+      }),
+    ).toEqual([{ ...fixtures.taskAppend, channel: "commentary" }]);
     expect(
       encodeNativeLiveAppend({
         delegationId: "delegation-fictional",
@@ -184,11 +194,18 @@ describe("pinned native Live wire", () => {
       encodeNativeLiveAppend({ delegationId: "bad/id", channel: "quiet", text: "x" }),
     ).toThrow();
     expect(() => encodeNativeLiveAppend({ channel: "quiet", text: "\udc00" })).toThrow();
+    expect(() => encodeNativeLiveAppend({ channel: "commentary", text: " " })).toThrow();
     expect(() => encodeNativeLiveAppend({ channel: "speakable", text: " " })).toThrow();
     expect(() =>
       encodeNativeLiveAppend({
         channel: "quiet",
         text: "x".repeat(NATIVE_LIVE_MAX_CONTEXT_BYTES + 1),
+      }),
+    ).toThrow();
+    expect(() =>
+      encodeNativeLiveAppend({
+        channel: "commentary",
+        text: "x".repeat(NATIVE_LIVE_MAX_NARRATION_BYTES + 1),
       }),
     ).toThrow();
     expect(() =>

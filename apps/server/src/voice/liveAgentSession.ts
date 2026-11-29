@@ -10,6 +10,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { LiveConnectionError } from "@t3tools/provider-core/server/liveConnection";
+import { sentMessageFromToolItem } from "@t3tools/shared/toolOutput";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -34,6 +35,8 @@ const terminal = new Set(["completed", "failed", "cancelled", "interrupted", "ro
 const fail = () => new LiveConnectionError({ reason: "incompatible-protocol" });
 const bounded = (value: string, max: number) => Buffer.byteLength(value, "utf8") <= max;
 const PROGRESS_FRESH_MS = 20000;
+const COMMENTARY_COOLDOWN_MS = 15000;
+const MAX_MIDTURN_COMMENTARY = 12;
 const DISCOVERY_BATCH = 8;
 const CONTEXT_BATCH = 8;
 const TASK_CONTEXT_BYTES = 4096;
@@ -64,9 +67,12 @@ type RunFeedback = {
   delegationId?: string;
   runId: RunId;
   status: string;
+  preexisting: boolean;
   contextAfter?: string;
   progress: number;
   seen: Set<string>;
+  commentaryCount: number;
+  commentarySeen: Set<string>;
   context: Map<
     string,
     {
@@ -157,6 +163,7 @@ export const makeLiveAgentSession = Effect.fn("LiveAgent.make")(function* (input
   let narrationGeneration = 0;
   let progressAt = 0;
   let progressSourceAt = Number.NEGATIVE_INFINITY;
+  let commentaryAt = Number.NEGATIVE_INFINITY;
   const transcriptIds = new Set<string>();
   const turnIds = new Set<string>();
   const stop = Effect.sync(() => {
@@ -309,8 +316,11 @@ export const makeLiveAgentSession = Effect.fn("LiveAgent.make")(function* (input
       feedback.set(run.id, {
         runId: run.id,
         status: run.status,
+        preexisting: true,
         progress: 0,
         seen: new Set(),
+        commentaryCount: 0,
+        commentarySeen: new Set(),
         context: new Map(),
       });
     }
@@ -480,8 +490,11 @@ export const makeLiveAgentSession = Effect.fn("LiveAgent.make")(function* (input
       delegationId: event.delegationId,
       runId: sent.run.id,
       status: sent.run.status,
+      preexisting: false,
       progress: 0,
       seen: new Set(),
+      commentaryCount: 0,
+      commentarySeen: new Set(),
       context: new Map(),
     });
     yield* input.send({
@@ -691,8 +704,11 @@ export const makeLiveAgentSession = Effect.fn("LiveAgent.make")(function* (input
       feedback.set(run.id, {
         runId: run.id,
         status: run.status,
+        preexisting: false,
         progress: 0,
         seen: new Set(),
+        commentaryCount: 0,
+        commentarySeen: new Set(),
         context: new Map(),
       });
       yield* input.send({
@@ -727,6 +743,13 @@ export const makeLiveAgentSession = Effect.fn("LiveAgent.make")(function* (input
           generation: number;
         }
       | undefined;
+    let midTurnCommentary:
+      | {
+          current: RunFeedback;
+          message: import("@t3tools/contracts").OrchestrationV2ConversationMessage;
+          generation: number;
+        }
+      | undefined;
     const runIds = [...feedback.keys()];
     const records = yield* threads.getThreadRecords(
       threadId,
@@ -737,7 +760,7 @@ export const makeLiveAgentSession = Effect.fn("LiveAgent.make")(function* (input
         messageRunIds: runIds,
         messageRoles: ["assistant"],
         turnItemRunIds: runIds,
-        turnItemTypes: ["assistant_message"],
+        turnItemTypes: ["assistant_message", "dynamic_tool"],
       },
     );
     const runs = new Map(records.runs.map((run) => [run.id, run]));
@@ -979,6 +1002,64 @@ export const makeLiveAgentSession = Effect.fn("LiveAgent.make")(function* (input
           ...(item?.phase ? { phase: item.phase } : {}),
         });
       }
+      // Path B: explicit send_to_user tool calls during an active run are always speakable.
+      if (!terminal.has(run.status) && !speechBlocked() && speechOffers < DISCOVERY_BATCH) {
+        const directItems = (itemsByRun.get(run.id) ?? [])
+          .flatMap((item) => {
+            if (
+              item.type !== "dynamic_tool" ||
+              item.status !== "completed" ||
+              item.threadId !== threadId ||
+              item.runId !== run.id
+            )
+              return [];
+            if (item.providerTurnId != null)
+              return attempt?.rootNodeId === run.rootNodeId &&
+                attempt?.providerInstanceId === run.providerInstanceId &&
+                providerTurn !== undefined &&
+                item.providerTurnId === providerTurn.id &&
+                item.providerThreadId === providerTurn.providerThreadId &&
+                item.parentItemId === null
+                ? [item]
+                : [];
+            return item.nodeId === null || item.nodeId === run.rootNodeId ? [item] : [];
+          })
+          .sort((a, b) => a.ordinal - b.ordinal);
+        for (const item of directItems) {
+          if (speechOffers >= DISCOVERY_BATCH || speechBlocked()) break;
+          if (current.preexisting && DateTime.toEpochMillis(item.updatedAt) <= seededAt) continue;
+          const sentText = sentMessageFromToolItem(item)?.trim();
+          if (!sentText) continue;
+          const key = `send_to_user:${item.id}`;
+          const offered = resultOffers.get(key);
+          if (offered === "sent" || offered === "retried") continue;
+          if (resultOffers.size >= MAX_RESULT_OFFERS && !resultOffers.has(key)) {
+            const oldest = resultOffers.keys().next().value;
+            if (oldest !== undefined) resultOffers.delete(oldest);
+          }
+          resultOffers.set(key, offered === "pending" ? "retried" : "pending");
+          yield* append(
+            current.delegationId,
+            "speakable",
+            {
+              status: "mid_turn_message",
+              runId: current.runId,
+              turnItemId: item.id,
+              actualAgentMessage: sentText,
+              note: "Direct mid-turn message from the coding agent to the user. Convey it briefly; the task is still running.",
+            },
+            {
+              status: "mid_turn_message",
+              runId: current.runId,
+              turnItemId: item.id,
+              note: "Direct mid-turn message from the coding agent is too long for voice; tell the user to read it in T3.",
+            },
+          );
+          if (stopped) return;
+          resultOffers.set(key, "sent");
+          speechOffers++;
+        }
+      }
       if (
         requests.some((request) => request.nodeId === run.rootNodeId) &&
         !terminal.has(run.status)
@@ -1105,33 +1186,57 @@ export const makeLiveAgentSession = Effect.fn("LiveAgent.make")(function* (input
         continue;
       }
       const now = yield* Clock.currentTimeMillis;
+      if (speechBlocked()) continue;
       if (
-        notifications !== "progress" ||
-        speechBlocked() ||
-        current.progress >= 3 ||
-        now - progressAt < PROGRESS_FRESH_MS
-      )
-        continue;
-      const candidates = messages.filter(
-        (message) =>
-          !message.streaming &&
-          message.text.trim() &&
-          !current.seen.has(message.id) &&
-          phases.get(message.id)?.phase === "commentary" &&
-          !phases.get(message.id)?.streaming &&
-          DateTime.toEpochMillis(message.updatedAt) > seededAt &&
-          DateTime.toEpochMillis(message.updatedAt) >= humanAt &&
-          DateTime.toEpochMillis(message.updatedAt) > progressSourceAt &&
-          now - DateTime.toEpochMillis(message.updatedAt) <= PROGRESS_FRESH_MS,
-      );
-      const commentary = candidates.at(-1);
+        notifications === "progress" &&
+        current.progress < 3 &&
+        now - progressAt >= PROGRESS_FRESH_MS
+      ) {
+        const candidates = messages.filter(
+          (message) =>
+            !message.streaming &&
+            message.text.trim() &&
+            !current.seen.has(message.id) &&
+            phases.get(message.id)?.phase === "commentary" &&
+            !phases.get(message.id)?.streaming &&
+            DateTime.toEpochMillis(message.updatedAt) > seededAt &&
+            DateTime.toEpochMillis(message.updatedAt) >= humanAt &&
+            DateTime.toEpochMillis(message.updatedAt) > progressSourceAt &&
+            now - DateTime.toEpochMillis(message.updatedAt) <= PROGRESS_FRESH_MS,
+        );
+        const commentary = candidates.at(-1);
+        if (
+          commentary &&
+          (!progress ||
+            DateTime.toEpochMillis(commentary.updatedAt) >=
+              DateTime.toEpochMillis(progress.message.updatedAt))
+        )
+          progress = { current, message: commentary, generation };
+      }
+      // Path A: selective commentary lets the live model choose silence or a brief mid-turn update.
       if (
-        commentary &&
-        (!progress ||
-          DateTime.toEpochMillis(commentary.updatedAt) >=
-            DateTime.toEpochMillis(progress.message.updatedAt))
-      )
-        progress = { current, message: commentary, generation };
+        current.commentaryCount < MAX_MIDTURN_COMMENTARY &&
+        now - commentaryAt >= COMMENTARY_COOLDOWN_MS
+      ) {
+        const candidates = messages.filter((message) => {
+          if (message.streaming || !message.text.trim() || current.commentarySeen.has(message.id))
+            return false;
+          const item = phases.get(message.id);
+          if (item?.streaming || item?.phase === "final_answer") return false;
+          if (notifications === "progress" && item?.phase === "commentary") return false;
+          const updatedAt = DateTime.toEpochMillis(message.updatedAt);
+          if (current.preexisting && updatedAt <= seededAt) return false;
+          return updatedAt >= humanAt && now - updatedAt <= PROGRESS_FRESH_MS;
+        });
+        const update = candidates.at(-1);
+        if (
+          update &&
+          (!midTurnCommentary ||
+            DateTime.toEpochMillis(update.updatedAt) >=
+              DateTime.toEpochMillis(midTurnCommentary.message.updatedAt))
+        )
+          midTurnCommentary = { current, message: update, generation };
+      }
     }
     if (progress && !narratedFinal) {
       const now = yield* Clock.currentTimeMillis;
@@ -1161,6 +1266,36 @@ export const makeLiveAgentSession = Effect.fn("LiveAgent.make")(function* (input
           status: "progress",
           runId: current.runId,
           note: "Progress, not a final answer. Read the written T3 result.",
+        },
+      );
+    } else if (midTurnCommentary && !narratedFinal) {
+      const now = yield* Clock.currentTimeMillis;
+      const { current, message } = midTurnCommentary;
+      const sourceAt = DateTime.toEpochMillis(message.updatedAt);
+      if (
+        midTurnCommentary.generation !== narrationGeneration ||
+        now - sourceAt > PROGRESS_FRESH_MS ||
+        sourceAt < humanAt
+      )
+        return;
+      current.commentarySeen.add(message.id);
+      current.commentaryCount++;
+      commentaryAt = now;
+      yield* append(
+        current.delegationId,
+        "commentary",
+        {
+          source: "T3_mid_turn_update",
+          runId: current.runId,
+          messageId: message.id,
+          actualAgentUpdate: message.text,
+          note: "Optional mid-turn update; the task is still running. Stay silent for routine progress or polling (e.g., still running, checking again). Speak briefly only if this asks the user a question, reports a completed tracked task/thread, or hits a blocker.",
+        },
+        {
+          source: "T3_mid_turn_update",
+          runId: current.runId,
+          messageId: message.id,
+          note: "Optional mid-turn update is too long for voice. Stay silent unless the user needs to read it now.",
         },
       );
     }
