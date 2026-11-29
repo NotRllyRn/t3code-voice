@@ -127,13 +127,13 @@ supported by your browser. Voice and device changes apply to the next session;
 recovery keeps those choices and mute state. Native Live does not expose supported
 speed or tone controls here.
 
-By default, task feedback announces completion, blocked work, and requests for
-attention. Turn on **Read progress aloud** to also hear actual written coding-agent
-commentary. This switch also updates an active session. With it off, routine
-written updates stay in the chat rather than being sent for voice narration.
-Ask the coding agent for fresh status between announcements; the voice model
-does not continuously receive silent task updates. Private reasoning is never
-narrated. Task notifications wait while a
+By default, task feedback announces completion, blocked work, requests for
+attention, and explicit mid-turn `send_to_user` messages. Finalized mid-turn
+written updates are also forwarded on the live `commentary` channel so the voice
+model can stay silent for routine polling and speak briefly only for questions,
+blockers, or completed tracked work. Turn on **Read progress aloud** to force
+narration of coding-agent commentary updates. This switch also updates an active
+session. Private reasoning is never narrated. Task notifications wait while a
 native human turn is active, then resume after its final transcript. There is a
 short detection boundary before the native service reports that turn; this is
 not a guarantee against every interruption.
