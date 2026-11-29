@@ -3452,7 +3452,31 @@ it.effect(
         yield* agent.poll;
         expect(appends.filter((event) => event.channel === "commentary")).toHaveLength(1);
 
-        // 3. Unphased final answer + slow (>5s) run completion: terminal speakable only, zero commentary.
+        // 3. Unphased final answer + interrupted tool + slow (>5s) completion: terminal speakable only, zero commentary.
+        yield* store.apply({
+          ...base,
+          type: "turn-item.updated",
+          payload: {
+            id: TurnItemId.make("interrupted-tool"),
+            threadId,
+            runId: run.id,
+            nodeId: run.rootNodeId,
+            ordinal: 3,
+            type: "dynamic_tool",
+            status: "interrupted",
+            startedAt: DateTime.makeUnsafe(25000),
+            completedAt: DateTime.makeUnsafe(25000),
+            updatedAt: DateTime.makeUnsafe(25000),
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            title: null,
+            toolName: "schedule",
+            input: { DurationSeconds: 60 },
+            output: null,
+          },
+        });
         yield* emitMsg("unphased-final", "All done.", 26000, { ordinal: 4 });
         yield* agent.poll;
         yield* TestClock.adjust("6 seconds");

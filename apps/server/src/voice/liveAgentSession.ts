@@ -1003,28 +1003,27 @@ export const makeLiveAgentSession = Effect.fn("LiveAgent.make")(function* (input
           ...(item?.phase ? { phase: item.phase } : {}),
         });
       }
+      const isRootAttemptItem = (item: import("@t3tools/contracts").OrchestrationV2TurnItem) => {
+        if (item.threadId !== threadId || item.runId !== run.id || item.parentItemId !== null)
+          return false;
+        if (item.providerTurnId != null)
+          return (
+            attempt?.rootNodeId === run.rootNodeId &&
+            attempt?.providerInstanceId === run.providerInstanceId &&
+            providerTurn !== undefined &&
+            item.providerTurnId === providerTurn.id &&
+            item.providerThreadId === providerTurn.providerThreadId
+          );
+        return item.nodeId === null || item.nodeId === run.rootNodeId;
+      };
       // Path B: explicit send_to_user tool calls are always speakable, including if deferred until run completion.
       if (!stopped && !speechBlocked() && speechOffers < DISCOVERY_BATCH) {
         const directItems = (itemsByRun.get(run.id) ?? [])
-          .flatMap((item) => {
-            if (
-              item.type !== "dynamic_tool" ||
-              item.status !== "completed" ||
-              item.threadId !== threadId ||
-              item.runId !== run.id ||
-              item.parentItemId !== null
-            )
-              return [];
-            if (item.providerTurnId != null)
-              return attempt?.rootNodeId === run.rootNodeId &&
-                attempt?.providerInstanceId === run.providerInstanceId &&
-                providerTurn !== undefined &&
-                item.providerTurnId === providerTurn.id &&
-                item.providerThreadId === providerTurn.providerThreadId
-                ? [item]
-                : [];
-            return item.nodeId === null || item.nodeId === run.rootNodeId ? [item] : [];
-          })
+          .flatMap((item) =>
+            item.type === "dynamic_tool" && item.status === "completed" && isRootAttemptItem(item)
+              ? [item]
+              : [],
+          )
           .sort((a, b) => a.ordinal - b.ordinal);
         for (const item of directItems) {
           if (stopped || speechOffers >= DISCOVERY_BATCH || speechBlocked()) break;
@@ -1226,14 +1225,11 @@ export const makeLiveAgentSession = Effect.fn("LiveAgent.make")(function* (input
         current.commentaryCount < MAX_MIDTURN_COMMENTARY &&
         now - commentaryAt >= COMMENTARY_COOLDOWN_MS
       ) {
-        const runItems = itemsByRun.get(run.id) ?? [];
-        const hasActiveTool = runItems.some(
+        const rootItems = (itemsByRun.get(run.id) ?? []).filter(isRootAttemptItem);
+        const hasActiveTool = rootItems.some(
           (item) =>
             item.type === "dynamic_tool" &&
-            item.parentItemId === null &&
-            item.status !== "completed" &&
-            item.status !== "failed" &&
-            item.status !== "cancelled",
+            (item.status === "pending" || item.status === "running"),
         );
         const candidates = messages.filter((message) => {
           if (
@@ -1256,7 +1252,7 @@ export const makeLiveAgentSession = Effect.fn("LiveAgent.make")(function* (input
           if (
             item.phase === undefined &&
             !hasActiveTool &&
-            !runItems.some((other) => other.ordinal > item.ordinal)
+            !rootItems.some((other) => other.ordinal > item.ordinal)
           )
             return false;
           const updatedAt = DateTime.toEpochMillis(message.updatedAt);
