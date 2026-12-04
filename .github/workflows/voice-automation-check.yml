@@ -35,5 +35,5 @@ jobs:
         with:
           install-args: --frozen-lockfile --filter=t3... --filter=@t3tools/scripts...
           save-pnpm-store: false
-      - name: Test stable-release validation, signed delivery and build gates
+      - name: Test voice build gates and signed webhook delivery
         run: vp test run --config scripts/voice-automation.vite.config.ts

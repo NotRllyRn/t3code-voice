@@ -12,8 +12,6 @@ export default defineConfig({
     ...testConfig,
     fileParallelism: false,
     include: [
-      "scripts/voice-upstream-poll.test.ts",
-      "scripts/voice-upstream-coordinator.test.ts",
       "scripts/voice-build-workflow.test.ts",
       "apps/server/src/scheduledTasks/ScheduledTaskService.webhook.test.ts",
     ],

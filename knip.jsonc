@@ -18,7 +18,7 @@
       "vitest": { "entry": [".github/**/*.test.cjs"] },
     },
     "evals": {
-      "entry": ["mcp-tool-use/voice-upstream-cases.ts", "workflow-authoring/fixtures/*.ts"],
+      "entry": ["workflow-authoring/fixtures/*.ts"],
     },
     "scripts": {
       // Knip loads its preprocessor through a CLI option; native verification and
